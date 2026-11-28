@@ -19,8 +19,9 @@ on:
   # cron-job.org se trigger karo (SETUP-TIMING.md me steps hain).
   # =================================================================
   schedule:
-    - cron: '10 8 * * 1-5'    # 01:40 PM IST fire -> observed delay ke baad ~6 PM IST
-    - cron: '15 10 * * 1-5'   # 03:45 PM IST safety net (NSE close ke baad)
+    - cron: '20 5 * * 1-5'    # 10:50 AM IST fire -> 7-9h GitHub runner delay ke baad ~6-8 PM IST
+    - cron: '10 8 * * 1-5'    # 01:40 PM IST secondary slot (agar 05:20 early skip ho jaye)
+    - cron: '15 10 * * 1-5'   # 03:45 PM IST safety net (NSE close ke baad guaranteed)
 
   # Abhi turant chahiye to: Actions tab -> Run workflow button.
   workflow_dispatch:
@@ -70,30 +71,37 @@ jobs:
             exit 0
           fi
 
-          # Agar GitHub primary slot ko bina delay ke chala de, to NSE
-          # (3:30 PM IST close) se pehle data adhoora ho sakta hai.
-          # Aise runs skip honge; 3:45 PM backup ya external dispatch pakad lega.
+          # NSE session-window guard:
+          # 1) Mon-Fri >= 15:40 IST  -> aaj ka completed NSE session (TODAY)
+          # 2) Tue-Sat 00:00-08:29 IST -> GitHub runner 8-10h delay hokar midnight ke
+          #    baad chala: kal ke NSE session ka catch-up allow karo (pehle HHMM < 1540
+          #    iske karan Nov 9, 23, 24, 25 ke delayed runs galti se skip ho gaye the).
+          # 3) 08:30-15:39 IST (pre-open / live market) ya weekend -> skip.
+          DOW=$(TZ=Asia/Kolkata date +%u)          # 1=Mon .. 7=Sun
           HHMM=$(TZ=Asia/Kolkata date +%H%M)
-          if [ "$HHMM" -lt 1540 ]; then
+          HHMM_NUM=$((10#$HHMM))
+
+          if [ "$DOW" -ge 1 ] && [ "$DOW" -le 5 ] && [ "$HHMM_NUM" -ge 1540 ]; then
+            SESSION_DATE=$(TZ=Asia/Kolkata date +%F)
+            echo "Post-market window (IST $HHMM) -> target NSE session: $SESSION_DATE"
+          elif [ "$DOW" -ge 2 ] && [ "$DOW" -le 6 ] && [ "$HHMM_NUM" -lt 830 ]; then
+            SESSION_DATE=$(TZ=Asia/Kolkata date -d "yesterday" +%F)
+            echo "Post-midnight delayed runner catch-up (IST $HHMM) -> target NSE session: $SESSION_DATE"
+          else
             echo "run=no" >> "$GITHUB_OUTPUT"
-            echo "::notice::Abhi $HHMM IST - NSE band nahi hua, data adhoora hoga. Skip."
+            echo "::notice::Abhi $HHMM IST (DOW=$DOW) - NSE close window nahi hai. Skip."
             exit 0
           fi
 
-          TODAY_IST=$(TZ=Asia/Kolkata date +%F)
-          echo "Aaj (IST): $TODAY_IST"
-
-          # Aaj market close ke baad report ACTUALLY bani kya?
-          # Sirf run success hona kaafi nahi: guard-skip run bhi success hota hai.
-          # Artifact tabhi banta hai jab report generate hui. Early morning/manual
-          # test artifacts ko ignore karo, warna evening mail galti se skip ho jayega.
+          # Is SESSION_DATE ke market close (15:40 IST = 10:10 UTC) ke baad report
+          # ACTUALLY bani kya? Sirf run success hona kaafi nahi: guard-skip run bhi
+          # success hota hai. Artifact tabhi banta hai jab report generate hui.
+          CutoffUTC="${SESSION_DATE}T10:10:00Z"
           DONE=0
           IDS=$(gh api "/repos/${{ github.repository }}/actions/workflows/daily.yml/runs?status=success&per_page=40" \
             --jq "[.workflow_runs[]
                    | select(.id != ${{ github.run_id }})
-                   | (.updated_at | fromdateiso8601 + 19800) as \$ts
-                   | select((\$ts | strftime(\"%Y-%m-%d\")) == \"$TODAY_IST\")
-                   | select((\$ts | strftime(\"%H%M\") | tonumber) >= 1540)
+                   | select(.updated_at >= \"$CutoffUTC\")
                    | .id] | .[]" 2>/dev/null) || IDS=""
 
           for rid in $IDS; do
@@ -101,17 +109,17 @@ jobs:
                   --jq '.total_count' 2>/dev/null) || N=0
             [ -z "$N" ] && N=0
             if [ "$N" -gt 0 ]; then
-              echo "Run $rid ne market close ke baad report bheji thi (artifacts: $N)"
+              echo "Run $rid ne session $SESSION_DATE ke close ke baad report bheji thi (artifacts: $N)"
               DONE=$((DONE + 1))
             else
               echo "Run $rid skip hua tha (koi artifact nahi) - nahi gina"
             fi
           done
 
-          echo "Aaj ke post-market report runs: $DONE"
+          echo "Session $SESSION_DATE ke post-market report runs: $DONE"
           if [ "$DONE" -gt 0 ]; then
             echo "run=no" >> "$GITHUB_OUTPUT"
-            echo "::notice::Aaj ka post-market mail already ja chuka hai - ye backup slot skip."
+            echo "::notice::Session $SESSION_DATE ka post-market mail already ja chuka hai - ye backup slot skip."
           else
             echo "run=yes" >> "$GITHUB_OUTPUT"
           fi

@@ -24,10 +24,13 @@ ko exact 6 PM IST par rakhna reliable **nahi** hai, kyunki GitHub use late
 chala sakta hai.
 
 Repo me ab old `12:30 UTC / 6:00 PM IST` GitHub slot hata diya gaya hai.
-Backup ke liye workflow me adjusted slots hain:
+Backup ke liye workflow me 3 adjusted slots hain (aur midnight-delay catch-up guard bhi laga hai):
 
-- `08:10 UTC` / `01:40 PM IST` — observed GitHub delay ke baad approx 6 PM IST
-- `10:15 UTC` / `03:45 PM IST` — market close ke baad safety net
+- `05:20 UTC` / `10:50 AM IST` — 7–9 ghante GitHub runner delay ke baad ~6–8 PM IST
+- `08:10 UTC` / `01:40 PM IST` — secondary slot (agar pehla slot early skip ho jaye)
+- `10:15 UTC` / `03:45 PM IST` — market close ke baad guaranteed safety net
+
+> **Important Fix (19 Nov 2026 cron-job.org disable issue):** Agar aapka purana `cron-job.org` job `401 Unauthorized` / `404` dekar disable ho gaya tha, uski wajah URL me purana repo naam (`daily-report`) aur expired/unscoped PAT tha. Niche naya sahi URL **`https://api.github.com/repos/abhayv7272/BMR/dispatches`** aur **`BMR`** repo-scoped token use karein.
 
 ## Best Solution
 
@@ -44,7 +47,7 @@ liye bahar se trigger karo.
 1. Kholo: https://github.com/settings/personal-access-tokens/new
 2. **Token name**: `daily-report-trigger`
 3. **Expiration**: `No expiration` (ya 1 year)
-4. **Repository access** → `Only select repositories` → **daily-report** chuno
+4. **Repository access** → `Only select repositories` → **BMR** chuno
 5. **Permissions** → `Repository permissions` → **Contents** → `Read and write`
 6. **Generate token** dabao → token copy karo (`github_pat_...`)
 
@@ -52,14 +55,14 @@ liye bahar se trigger karo.
 
 ### Step 2 — cron-job.org pe scheduler lagao
 
-1. https://cron-job.org/en/signup/ pe free account banao
-2. **CREATE CRONJOB** dabao
+1. https://cron-job.org/en/signup/ pe free account banao (ya existing disabled job edit karo)
+2. **CREATE CRONJOB** (ya **Edit**) dabao
 3. Bharo:
 
    | Field | Value |
    |---|---|
    | **Title** | `BMR Daily Report` |
-   | **URL** | `https://api.github.com/repos/abhayv7272/daily-report/dispatches` |
+   | **URL** | `https://api.github.com/repos/abhayv7272/BMR/dispatches` |
    | **Schedule** → Custom | Days: **Mon–Fri** · Time: **17:55** |
    | **Timezone** | `Asia/Kolkata` ← *ye zaroor set karna* |
 
