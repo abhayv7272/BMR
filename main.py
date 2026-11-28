@@ -37,6 +37,21 @@ EXIT_ALERT_DAYS = 3  # itne din ke andar exit hua to EXIT alert
 BENCHMARK_TICKER = "^NSEI"
 ENFORCE_NIFTY_REGIME = False
 
+# Calibrated Confluence Gate Thresholds (5.6-yr NSE-100 + Top-1500 live funnel validated;
+# env-overridable for instant tuning or legacy regression checks):
+# - EMA50 5-session ratio >= 0.992 (-0.8% max dip): permits normal 50-EMA bend during
+#   20-day Lower-BB pullbacks while still blocking true intermediate trend breakdowns.
+# - BB Lower 3-session slope >= -0.015 (-1.5%): matches research calibration while
+#   blocking volatility-expansion / falling-knife band collapses.
+# - Dual-horizon RS (30D or 60D vs NIFTY within 2.5%, with 30D >= -5% floor): prevents
+#   post-correction V-rally base-effect deadlocks when NIFTY 30D anchors on a panic low.
+EMA50_SLOPE_MIN_RATIO = float(os.environ.get("BMR_EMA50_SLOPE_MIN", "0.992"))
+BB_LOWER_PIERCE_MULT = float(os.environ.get("BMR_BB_PIERCE_MULT", "1.005"))
+BB_SLOPE_MIN = float(os.environ.get("BMR_BB_SLOPE_MIN", "-0.015"))
+RS_SPREAD_TOL = float(os.environ.get("BMR_RS_SPREAD_TOL", "0.025"))
+RS_60D_RET30_FLOOR = float(os.environ.get("BMR_RS_RET30_FLOOR", "-0.05"))
+RS_DUAL_HORIZON = os.environ.get("BMR_RS_DUAL_HORIZON", "1").strip().lower() not in ("0", "false", "no")
+
 print(f"[*] Configured Parameters:")
 print(f"    - Target Universe    : NSE TOP{UNIVERSE_SIZE}")
 print(f"    - Portfolio Capital  : ₹{PORTFOLIO_CAPITAL:,.2f}")
@@ -46,6 +61,7 @@ print(f"    - Target 2 Gain      : +{(T2_MULT-1)*100:.0f}% (runner exit)")
 print(f"    - Position Tracker   : last {TRACK_DAYS} days signals, exit alert {EXIT_ALERT_DAYS} days")
 print(f"    - M4 Exit Plans        : score 0-2 FULL-T1 / score 3-4 FULL-RIDE")
 print(f"    - Max Holding Window : {MAX_HOLDING_DAYS} Trading Days (~1 - 1.5 months)")
+print(f"    - Gate Calibration   : EMA50>={EMA50_SLOPE_MIN_RATIO:.3f} | BBSlope>={BB_SLOPE_MIN*100:.1f}% | RS={'30D/60D' if RS_DUAL_HORIZON else '30D-only'}")
 print(f"    - Enforce Nifty Bull : {ENFORCE_NIFTY_REGIME}")
 
 
@@ -241,7 +257,7 @@ def build_universe(size=UNIVERSE_SIZE):
     meta = {'target': int(size), 'base': len(base), 'need': need, 'pool_source': None,
             'pool_size': 0, 'ranked_extras': 0, 'rank_chunks_failed': 0,
             'rank_with_data': 0, 'note': ''}
-    rows = list(base)
+    rows = list(base)[:int(size)] if int(size) < len(base) else list(base)
     if need > 0:
         pool, src = _fetch_nse_symbols()
         if pool:
@@ -322,25 +338,50 @@ def calculate_technical_indicators(df):
     tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
     data['ATR'] = tr.rolling(window=14).mean()
 
-    # 6. Relative Strength (30-day return)
+    # 6. Relative Strength (30-day & 60-day returns)
     data['Return_30D'] = (close - close.shift(30)) / (close.shift(30) + 1e-9)
+    data['Return_60D'] = (close - close.shift(60)) / (close.shift(60) + 1e-9)
     data['Vol_SMA20'] = data['Volume'].rolling(window=20).mean()
 
     return data
 
 def calculate_benchmark_regime(nifty_df):
     c = nifty_df['Close']
-    ema50 = c.ewm(span=50, adjust=False).mean().iloc[-1]
+    ema50_s = c.ewm(span=50, adjust=False).mean()
+    ema50 = ema50_s.iloc[-1]
+    ema50_prev5 = ema50_s.iloc[-6] if len(ema50_s) > 5 else ema50
     ema200 = c.ewm(span=200, adjust=False).mean().iloc[-1]
     cmp = c.iloc[-1]
     ret30 = (c.iloc[-1] - c.iloc[-31]) / c.iloc[-31] if len(c) > 31 else 0.0
+    ret60 = (c.iloc[-1] - c.iloc[-61]) / c.iloc[-61] if len(c) > 61 else float(ret30)
+    # Secular bull = CMP > EMA200 AND either EMA50 > EMA200 or post-correction V-recovery
+    # reclaim (CMP > EMA50, EMA50 rising over 5 sessions, and EMA50 within 0.5% of EMA200).
+    bull_reclaim = (cmp > ema50) and (ema50 > ema50_prev5) and (ema50 >= ema200 * 0.995)
     return {
         'cmp': float(cmp),
         'ema50': float(ema50),
         'ema200': float(ema200),
-        'is_bull_market': bool(cmp > ema200 and ema50 > ema200),
-        'nifty_30d_return': float(ret30)
+        'is_bull_market': bool((cmp > ema200) and ((ema50 > ema200) or bull_reclaim)),
+        'nifty_30d_return': float(ret30),
+        'nifty_60d_return': float(ret60),
     }
+
+
+def check_rs_ok(ret30_val, ret60_val, nifty_30d, nifty_60d=None):
+    """Relative Strength vs NIFTY 50 with dual-horizon V-rally base-effect protection."""
+    if np.isnan(ret30_val):
+        return True
+    if ret30_val >= nifty_30d - RS_SPREAD_TOL:
+        return True
+    if (
+        RS_DUAL_HORIZON
+        and nifty_60d is not None
+        and not np.isnan(ret60_val)
+        and ret60_val >= nifty_60d - RS_SPREAD_TOL
+        and ret30_val >= RS_60D_RET30_FLOOR
+    ):
+        return True
+    return False
 
 print("✅ Indicators Engine compiled with ddof=0 standard deviation parity!")
 
@@ -644,14 +685,14 @@ def tracker_status(legs, entry, cmp_now, entry_idx, dates, plan='PARTIAL', t1_to
 # (T1/SL/TIME) kya hota. Phase 3 ka promotion decision isi data se lena hai.
 # V0 = aaj ka behaviour (baseline, comparison ke liye).
 SHADOW_VARIANTS = {
-    'V0_current':      dict(label='V0 baseline (aaj ka code)',        bb_slope_thr=0.012, ema50_guard=True,  macd_gate=True),
-    'V1_bb3':          dict(label='V1 bb slope -1.2% -> -3.0%',       bb_slope_thr=0.030, ema50_guard=True,  macd_gate=True),
-    'V2_bb3_noslope':  dict(label='V2 bb -3.0% + EMA50 guard OFF',    bb_slope_thr=0.030, ema50_guard=False, macd_gate=True),
-    'V3_nomacd':       dict(label='V3 MACD turn gate OFF',            bb_slope_thr=0.012, ema50_guard=True,  macd_gate=False),
+    'V0_current':      dict(label='V0 baseline (aaj ka code)',        bb_slope_thr=abs(BB_SLOPE_MIN), ema50_guard=True,  macd_gate=True),
+    'V1_bb3':          dict(label='V1 bb slope -1.5% -> -3.0%',       bb_slope_thr=0.030,             ema50_guard=True,  macd_gate=True),
+    'V2_bb3_noslope':  dict(label='V2 bb -3.0% + EMA50 guard OFF',    bb_slope_thr=0.030,             ema50_guard=False, macd_gate=True),
+    'V3_nomacd':       dict(label='V3 MACD turn gate OFF',            bb_slope_thr=abs(BB_SLOPE_MIN), ema50_guard=True,  macd_gate=False),
 }
 
 
-def _gate_stack(vals, idx, variant, nifty_ret30):
+def _gate_stack(vals, idx, variant, nifty_ret30, nifty_ret60=None):
     """Trigger check with (optional) loosened thresholds. Pure function.
 
     Same rules as the live screener, only the variant knobs differ, so the
@@ -661,13 +702,14 @@ def _gate_stack(vals, idx, variant, nifty_ret30):
     c, o, h, l = vals['c'], vals['o'], vals['h'], vals['l']
     lb, bls, rsi, hist = vals['lb'], vals['bls'], vals['rsi'], vals['hist']
     atr, e50, e200, ret30 = vals['atr'], vals['e50'], vals['e200'], vals['ret30']
+    ret60 = vals.get('ret60')
     if np.isnan(atr[idx]) or atr[idx] <= 0 or np.isnan(e200[idx]):
         return False
     if not (c[idx] > e200[idx] and e50[idx] > e200[idx]):
         return False
-    if variant['ema50_guard'] and e50[idx] < e50[idx - 5] * 0.998:
+    if variant['ema50_guard'] and e50[idx] < e50[idx - 5] * EMA50_SLOPE_MIN_RATIO:
         return False
-    if not any(l[idx - k] <= lb[idx - k] * 1.005 for k in range(2)):
+    if not any(l[idx - k] <= lb[idx - k] * BB_LOWER_PIERCE_MULT for k in range(2)):
         return False
     if not (np.isnan(bls[idx]) or bls[idx] >= -variant['bb_slope_thr']):
         return False
@@ -683,7 +725,8 @@ def _gate_stack(vals, idx, variant, nifty_ret30):
     candle_range = h[idx] - l[idx] + 1e-6
     if not ((lower_wick / candle_range >= 0.20) or (c[idx] >= (h[idx] + l[idx]) * 0.50) or (c[idx] > c[idx - 1])):
         return False
-    if not np.isnan(ret30[idx]) and ret30[idx] < nifty_ret30 - 0.025:
+    r60_val = ret60[idx] if ret60 is not None else np.nan
+    if not check_rs_ok(ret30[idx], r60_val, nifty_ret30, nifty_ret60):
         return False
     sl = min(l[idx - 2], l[idx - 1], l[idx]) - (1.3 * atr[idx])
     risk = (c[idx] - sl) / c[idx]
@@ -702,10 +745,10 @@ def _shadow_signal_levels(vals, idx, nifty_ret30):
     t2 = round(max(float(ub[idx]), entry * T2_MULT), 2)
     return dict(entry=entry, sl=sl, t1=t1, t2=t2, rsi=round(float(rsi[idx]), 1),
                 bb_slope=round(float(bls[idx]) * 100.0, 2) if not np.isnan(bls[idx]) else None,
-                ema50_ok=bool(e50[idx] >= e50[idx - 5] * 0.998))
+                ema50_ok=bool(e50[idx] >= e50[idx - 5] * EMA50_SLOPE_MIN_RATIO))
 
 
-def _shadow_retro(vals, last_idx, nifty_ret30, variant, plan='FULL_T1'):
+def _shadow_retro(vals, last_idx, nifty_ret30, variant, plan='FULL_T1', nifty_ret60=None):
     """Last TRACK_DAYS sessions ka forward-test (T1/SL/TIME/OPEN).
 
     Entry = signal ke agle din ka open, exit = existing simulate_exits engine.
@@ -714,8 +757,10 @@ def _shadow_retro(vals, last_idx, nifty_ret30, variant, plan='FULL_T1'):
     c, o, h, l = vals['c'], vals['o'], vals['h'], vals['l']
     first = max(101, last_idx - TRACK_DAYS)
     for idx in range(first, last_idx):
-        _mom = nifty_ret30(vals['dates'][idx].date()) if callable(nifty_ret30) else nifty_ret30
-        if not _gate_stack(vals, idx, variant, _mom):
+        _d = vals['dates'][idx].date()
+        _mom = nifty_ret30(_d) if callable(nifty_ret30) else nifty_ret30
+        _mom60 = nifty_ret60(_d) if callable(nifty_ret60) else nifty_ret60
+        if not _gate_stack(vals, idx, variant, _mom, _mom60):
             continue
         e_idx = idx + 1
         entry = float(o[e_idx])
@@ -787,7 +832,7 @@ def run_screener(universe_df, capital=500000, risk_pct=1.0):
         _empty = pd.DataFrame({'Close': [100.0] * 250},
                               index=pd.bdate_range(end=_today_ist(), periods=250))
         regime = {'cmp': float('nan'), 'ema50': float('nan'), 'ema200': float('nan'),
-                  'is_bull_market': False, 'nifty_30d_return': 0.0,
+                  'is_bull_market': False, 'nifty_30d_return': 0.0, 'nifty_60d_return': 0.0,
                   'valid': False, 'error': bench_err}
         nifty = _empty
     else:
@@ -799,15 +844,23 @@ def run_screener(universe_df, capital=500000, risk_pct=1.0):
     regime_desc = "BULL MARKET (Safe to Swing Trade)" if regime['is_bull_market'] else "CORRECTION (Caution Recommended)"
     _nc = nifty['Close']
     nifty_mom_map = {}
+    nifty_mom60_map = {}
     for _k in range(30, len(_nc)):
         _dd = nifty.index[_k]
         _dd = _dd.date() if hasattr(_dd, "date") else _dd
         nifty_mom_map[_dd] = float((_nc.iloc[_k] - _nc.iloc[_k-30]) / _nc.iloc[_k-30])
+        if _k >= 60:
+            nifty_mom60_map[_dd] = float((_nc.iloc[_k] - _nc.iloc[_k-60]) / _nc.iloc[_k-60])
     def _nifty_mom_on(_d):
         if _d in nifty_mom_map:
             return nifty_mom_map[_d]
         _past = [x for x in nifty_mom_map.keys() if x <= _d]
         return nifty_mom_map[max(_past)] if _past else regime['nifty_30d_return']
+    def _nifty_mom60_on(_d):
+        if _d in nifty_mom60_map:
+            return nifty_mom60_map[_d]
+        _past = [x for x in nifty_mom60_map.keys() if x <= _d]
+        return nifty_mom60_map[max(_past)] if _past else regime.get('nifty_60d_return', regime['nifty_30d_return'])
     print(f"[+] NIFTY 50 CMP: ₹{regime['cmp']:,.2f} | 200 EMA: ₹{regime['ema200']:,.2f}")
     print(f"[+] Market Regime: {regime_desc}\n")
 
@@ -1015,6 +1068,7 @@ def run_screener(universe_df, capital=500000, risk_pct=1.0):
                 hist = df['MACD_Hist'].values
                 atr = df['ATR'].values
                 ret30 = df['Return_30D'].values
+                ret60 = df['Return_60D'].values
                 dates = df.index
 
                 if np.isnan(atr[i]) or atr[i] <= 0 or np.isnan(ema200[i]):
@@ -1031,14 +1085,14 @@ def run_screener(universe_df, capital=500000, risk_pct=1.0):
                 else:
                     # --- 1. ACTIONABLE TRADE EVALUATION (7 CONFLUENCE RULES) ---
                     if is_uptrend:
-                        # Rule 2: 50 EMA Slope Guard
-                        slope_ok = not (ema50[i] < ema50[i-5] * 0.998)
-                        # Rule 3: Relative Strength vs Nifty 50
-                        rs_ok = True if np.isnan(ret30[i]) else (ret30[i] >= regime['nifty_30d_return'] - 0.025)
+                        # Rule 2: 50 EMA Slope Guard (calibrated for Lower-BB pullbacks)
+                        slope_ok = not (ema50[i] < ema50[i-5] * EMA50_SLOPE_MIN_RATIO)
+                        # Rule 3: Relative Strength vs Nifty 50 (30D or 60D dual-horizon)
+                        rs_ok = check_rs_ok(ret30[i], ret60[i], regime['nifty_30d_return'], regime.get('nifty_60d_return'))
                         # Rule 4: Lower Band Touch
-                        pierced_lower = any(l[i-k] <= bb_low[i-k] * 1.005 for k in range(2))
+                        pierced_lower = any(l[i-k] <= bb_low[i-k] * BB_LOWER_PIERCE_MULT for k in range(2))
                         # Rule 5: Lower Band Slope Filter
-                        bb_slope_ok = not (not np.isnan(bb_low_slope[i]) and bb_low_slope[i] < -0.012)
+                        bb_slope_ok = not (not np.isnan(bb_low_slope[i]) and bb_low_slope[i] < BB_SLOPE_MIN)
                         # Rule 6: RSI Reversal Hook
                         rsi_oversold = any(rsi[i-k] <= 40 for k in range(3))
                         rsi_hook = (rsi[i] > rsi[i-1]) and (rsi[i] >= 28)
@@ -1152,9 +1206,9 @@ def run_screener(universe_df, capital=500000, risk_pct=1.0):
                 try:
                     _vals = {'c': c, 'o': o, 'h': h, 'l': l, 'lb': bb_low, 'ub': bb_up,
                              'bls': bb_low_slope, 'rsi': rsi, 'hist': hist, 'atr': atr,
-                             'e50': ema50, 'e200': ema200, 'ret30': ret30, 'dates': dates}
+                             'e50': ema50, 'e200': ema200, 'ret30': ret30, 'ret60': ret60, 'dates': dates}
                     for _vkey, _v in SHADOW_VARIANTS.items():
-                        if _gate_stack(_vals, i, _v, regime['nifty_30d_return']):
+                        if _gate_stack(_vals, i, _v, regime['nifty_30d_return'], regime.get('nifty_60d_return')):
                             diag['shadow_today'][_vkey] += 1
                             if _vkey != 'V0_current' and _pend is None:
                                 _lvl = _shadow_signal_levels(_vals, i, regime['nifty_30d_return'])
@@ -1166,7 +1220,7 @@ def run_screener(universe_df, capital=500000, risk_pct=1.0):
                                     'rsi': _lvl['rsi'], 'bb_slope_pct': _lvl['bb_slope'],
                                     'ema50_ok': _lvl['ema50_ok'],
                                 })
-                        _statuses = _shadow_retro(_vals, i, _nifty_mom_on, _v)
+                        _statuses = _shadow_retro(_vals, i, _nifty_mom_on, _v, nifty_ret60=_nifty_mom60_on)
                         _st = _shadow_stats(_statuses)
                         _agg = diag['shadow_retro'][_vkey]
                         for _k in _st:
@@ -1187,11 +1241,13 @@ def run_screener(universe_df, capital=500000, risk_pct=1.0):
                     if p_i < 100: continue
                     if p_i <= _ticker_busy: continue
                     if not (c[p_i] > ema200[p_i] and ema50[p_i] > ema200[p_i]): continue
-                    if ema50[p_i] < ema50[p_i-5] * 0.998: continue
-                    _nm0 = _nifty_mom_on(dates[p_i].date())
-                    if not (True if np.isnan(ret30[p_i]) else (ret30[p_i] >= _nm0 - 0.025)): continue
-                    if bb_low_slope[p_i] < -0.012: continue
-                    if not any(l[p_i-k] <= bb_low[p_i-k] * 1.005 for k in range(2)): continue
+                    if ema50[p_i] < ema50[p_i-5] * EMA50_SLOPE_MIN_RATIO: continue
+                    _p_date = dates[p_i].date()
+                    _nm0 = _nifty_mom_on(_p_date)
+                    _nm60_0 = _nifty_mom60_on(_p_date)
+                    if not check_rs_ok(ret30[p_i], ret60[p_i], _nm0, _nm60_0): continue
+                    if (not np.isnan(bb_low_slope[p_i])) and bb_low_slope[p_i] < BB_SLOPE_MIN: continue
+                    if not any(l[p_i-k] <= bb_low[p_i-k] * BB_LOWER_PIERCE_MULT for k in range(2)): continue
                     if not (any(rsi[p_i-k] <= 40 for k in range(3)) and rsi[p_i] > rsi[p_i-1] and rsi[p_i] >= 28): continue
                     if not (hist[p_i] > hist[p_i-1]): continue
                     _lw0 = min(o[p_i], c[p_i]) - l[p_i]
@@ -1619,7 +1675,8 @@ def export_to_excel(results, regime_info, universe_label="NSE Top 1000"):
         ("NIFTY 50 50-Day EMA", f"₹{regime_info.get('ema50', 0):,.2f}", "Intermediate trend benchmark"),
         ("NIFTY 50 200-Day EMA", f"₹{regime_info.get('ema200', 0):,.2f}", "Long-term secular bull/bear dividing line"),
         ("Market Regime Status", "BULL MARKET" if regime_info.get('is_bull_market') else "CORRECTION / CHOPPY", "Trade full size in Bull; Reduce risk in Correction"),
-        ("NIFTY 30-Day Momentum Return", f"{regime_info.get('nifty_30d_return', 0)*100:+.2f}%", "Stocks must beat this benchmark to qualify (RS Filter)")
+        ("NIFTY 30-Day Momentum Return", f"{regime_info.get('nifty_30d_return', 0)*100:+.2f}%", "Short-term RS benchmark (within 2.5% tolerance)"),
+        ("NIFTY 60-Day Momentum Return", f"{regime_info.get('nifty_60d_return', regime_info.get('nifty_30d_return', 0))*100:+.2f}%", "Medium-term RS benchmark (V-rally base-effect anchor)")
     ]
     for r_i, (k, v, desc) in enumerate(nifty_rows, 4):
         c1 = ws4.cell(row=r_i, column=1, value=k); c2 = ws4.cell(row=r_i, column=2, value=v); c3 = ws4.cell(row=r_i, column=3, value=desc)
@@ -1688,10 +1745,10 @@ def export_to_excel(results, regime_info, universe_label="NSE Top 1000"):
     ws4.cell(row=r_f, column=2, value="Stocks blocked").font = font_header; ws4.cell(row=r_f, column=2).fill = fill_header_amber
     ws4.cell(row=r_f, column=3, value="Gate ka matlab").font = font_header; ws4.cell(row=r_f, column=3).fill = fill_header_amber
     _gate_desc = {
-        'ema50_slope': "EMA50 5 din me 0.2% se zyada neeche (trend toot raha)",
-        'rs_vs_nifty': "Stock Nifty se 2.5%+ peeche (relative strength weak)",
+        'ema50_slope': f"EMA50 5 din me {(1.0 - EMA50_SLOPE_MIN_RATIO)*100:.1f}% se zyada neeche (trend toot raha)",
+        'rs_vs_nifty': "Stock Nifty se 30D aur 60D dono par 2.5%+ peeche (relative strength weak)",
         'bb_lower_pierce': "Lower band touch/pierce nahi hua (setup hi nahi bana)",
-        'bb_slope_ok': "Lower band 3 din me 1.2%+ neeche (falling knife guard)",
+        'bb_slope_ok': f"Lower band 3 din me {abs(BB_SLOPE_MIN)*100:.1f}%+ neeche (falling knife guard)",
         'rsi_oversold': "RSI 3 din me 40 se neeche nahi gaya",
         'rsi_hook': "RSI kal se upar nahi (green hook missing)",
         'macd_turn': "MACD hist abhi turn nahi hua",
